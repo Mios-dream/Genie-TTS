@@ -1,5 +1,4 @@
 from collections import OrderedDict
-import queue
 
 
 class LRUCacheDict(OrderedDict):
@@ -18,11 +17,3 @@ class LRUCacheDict(OrderedDict):
         super().__setitem__(key, value)
         if len(self) > self.capacity:
             self.popitem(last=False)  # 删除最旧的（第一个）
-
-
-def clear_queue(q: queue.Queue) -> None:
-    while not q.empty():
-        try:
-            q.get_nowait()
-        except queue.Empty:
-            break

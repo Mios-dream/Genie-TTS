@@ -1,12 +1,15 @@
 import os
 from huggingface_hub import snapshot_download
 
+from .Config import get_download_data_dir
+
 
 GENIE_DATA_REPO_ID = "High-Logic/Genie"
 ROBERTA_REPO_ID = "litagin/chinese-roberta-wwm-ext-large-onnx"
 ROBERTA_DIRNAME = "roberta-wwm-ext-large-onnx"
 
 def _resolve_roberta_download(model_variant: str) -> tuple[str, list[str]]:
+    """返回所选 RoBERTa 精度的模型名和下载文件列表。"""
     variant = model_variant.lower().strip()
     if variant not in {"fp32", "fp16"}:
         raise ValueError(f"Unsupported roberta model_variant: {model_variant!r}")
@@ -16,9 +19,9 @@ def _resolve_roberta_download(model_variant: str) -> tuple[str, list[str]]:
 
 
 def download_roberta_data(model_variant: str = "fp32") -> str:
-    """下载仅用于中文韵律修复的可选 Chinese RoBERTa 资源。"""
+    """将可选的 FP32 或 FP16 中文 RoBERTa 下载到资源目录，返回本地路径。"""
     model_file, allow_patterns = _resolve_roberta_download(model_variant)
-    target_dir = os.path.join(GENIE_DATA_DIR, ROBERTA_DIRNAME)
+    target_dir = str(get_download_data_dir() / ROBERTA_DIRNAME)
 
     print(
         f"Downloading Chinese RoBERTa ({model_variant}) to {target_dir}. "
@@ -37,9 +40,8 @@ def download_roberta_data(model_variant: str = "fp32") -> str:
 
 
 def download_genie_data() -> None:
-    # 保持原来的 GenieData 下载行为不变，只是在后面追加下载可选的
-    # Chinese RoBERTa 资源，避免改动现有用户熟悉的入口和交互流程。
-    print(f"🚀 Starting download Genie-TTS resources… This may take a few moments. ⏳")
+    """下载基础 GenieData 资源和可选的中文 RoBERTa。"""
+    print("🚀 Starting download Genie-TTS resources… This may take a few moments. ⏳")
     snapshot_download(
         repo_id=GENIE_DATA_REPO_ID,
         repo_type="model",
@@ -53,65 +55,11 @@ def download_genie_data() -> None:
     print("✅ Genie-TTS resources downloaded successfully.")
 
 
-def ensure_exists(path: str, name: str):
+def ensure_exists(path: str | os.PathLike[str], name: str) -> None:
+    """检查所需资源是否存在，缺失时提示下载或配置资源目录。"""
     if not os.path.exists(path):
         raise FileNotFoundError(
             f"Required directory or file '{name}' was not found at: {path}\n"
-            f"Please download the pretrained models and place them under './GenieData', "
-            f"or set the environment variable GENIE_DATA_DIR to the correct directory."
+            "Download the pretrained models with genie_tts.download_genie_data(), "
+            "or pass their location to genie_tts.initialize(data_dir=...)."
         )
-
-
-"""
-文件结构与项目 Midori 同步。
-"""
-
-GENIE_DATA_DIR: str = os.getenv(
-    "GENIE_DATA_DIR",
-    "./GenieData"
-)
-
-"""
-Japanese_G2P_DIR: str = os.getenv(
-    "Japanese_G2P_DIR",
-    f"{GENIE_DATA_DIR}/G2P/JapaneseG2P"
-)
-"""
-
-English_G2P_DIR: str = os.getenv(
-    "English_G2P_DIR",
-    f"{GENIE_DATA_DIR}/G2P/EnglishG2P"
-)
-
-Chinese_G2P_DIR: str = os.getenv(
-    "Chinese_G2P_DIR",
-    f"{GENIE_DATA_DIR}/G2P/ChineseG2P"
-)
-
-HUBERT_MODEL_DIR: str = os.getenv(
-    "HUBERT_MODEL_DIR",
-    f"{GENIE_DATA_DIR}/chinese-hubert-base"
-)
-
-SV_MODEL: str = os.getenv(
-    "SV_MODEL",
-    f"{GENIE_DATA_DIR}/speaker_encoder.onnx"
-)
-
-ROBERTA_MODEL_DIR: str = os.getenv(
-    "ROBERTA_MODEL_DIR",
-    f"{GENIE_DATA_DIR}/RoBERTa"
-)
-
-if not os.path.exists(GENIE_DATA_DIR):
-    print("⚠️ GenieData folder not found.")
-    choice = input("Would you like to download it automatically from HuggingFace? (y/N): ").strip().lower()
-    if choice == "y":
-        download_genie_data()
-
-# ---- Run directory checks ----
-ensure_exists(HUBERT_MODEL_DIR, "HUBERT_MODEL_DIR")
-ensure_exists(SV_MODEL, "SV_MODEL")
-# 注意：这里故意不把 RoBERTa 资源设为强依赖检查，
-# 因为它只服务于中文韵律路径，应当保持为可选资源。
-# ensure_exists(ROBERTA_MODEL_DIR, "ROBERTA_MODEL_DIR")

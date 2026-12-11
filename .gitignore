@@ -43,3 +43,4 @@ wheels/
 
 # MacOS
 .DS_Store
+uv.lock

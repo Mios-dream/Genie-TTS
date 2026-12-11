@@ -1,21 +1,22 @@
 from PySide6.QtCore import Signal, QThread
 
-from ..Utils.Shared import context
-from ..Internal import load_character, set_reference_audio
+from ..Internal import get_reference_input, load_character, set_reference_audio
 from ..Core.Inference import tts_client
-from ..ModelManager import model_manager
+from ..Core.TTSPlayer import SAMPLE_RATE
 
 
 class InferenceWorker(QThread):
-    """执行推理任务的 Worker"""
+    """在 Qt 后台线程执行角色注册、参考音频设置或单句合成。"""
     finished = Signal(bool, str, object)  # success, message, data
 
     def __init__(self, request_data: dict, mode: str):
+        """保存 GUI 提交的请求参数与操作模式。"""
         super().__init__()
         self.req: dict = request_data
         self.mode: str = mode
 
     def run(self) -> None:
+        """调用共享推理入口，并通过 finished 信号返回状态和音频数据。"""
         try:
             if self.mode == 'load_character':
                 load_character(
@@ -35,27 +36,12 @@ class InferenceWorker(QThread):
                 self.finished.emit(True, "设置参考音频完成", None)
 
             elif self.mode == 'tts':
-                gsv_model = model_manager.get(self.req['character_name'])
-                tts_client.stop_event.clear()
-                audio_chunk = tts_client.tts(
-                    text=self.req['text'],
-                    prompt_audio=context.current_prompt_audio,
-                    encoder=gsv_model.T2S_ENCODER,
-                    first_stage_decoder=gsv_model.T2S_FIRST_STAGE_DECODER,
-                    stage_decoder=gsv_model.T2S_STAGE_DECODER,
-                    vocoder=gsv_model.VITS,
-                    prompt_encoder=gsv_model.PROMPT_ENCODER,
-                    language=gsv_model.LANGUAGE,
-                )
-                audio_chunk = audio_chunk.squeeze()
-                try:
-                    return_data = {
-                        "sample_rate": 32000,
-                        "audio_list": [audio_chunk],
-                    }
-                    self.finished.emit(True, "推理完成", return_data)
-                except Exception as e:
-                    self.finished.emit(False, f"数据解析失败: {e}", None)
+                character = self.req['character_name']
+                reference = get_reference_input(character)
+                audio = [chunk.squeeze() for chunk in tts_client.synthesize(character, reference, [self.req['text']])]
+                if not audio:
+                    raise RuntimeError("推理未返回音频")
+                self.finished.emit(True, "推理完成", {"sample_rate": SAMPLE_RATE, "audio_list": audio})
 
         except Exception as e:
             self.finished.emit(False, f"请求异常: {str(e)}", None)

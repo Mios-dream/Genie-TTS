@@ -3,7 +3,7 @@ import math
 import os
 from typing import List, Iterator, Tuple, Dict
 
-from ...Core.Resources import English_G2P_DIR
+from ...Core.Config import get_config
 
 
 class WordSegmenter:
@@ -133,7 +133,7 @@ class WordSegmenter:
 # Create a single instance to be used by the importing module.
 
 _segmenter = WordSegmenter()
-_segmenter.load(os.path.join(English_G2P_DIR, 'wordsegment'))
+_segmenter.load(os.path.join(get_config().english_g2p_dir, 'wordsegment'))
 
 
 def segment_text(text: str) -> List[str]:

@@ -1,38 +1,39 @@
+"""将 Genie-TTS 的角色管理与合成接口暴露为 HTTP 端点。"""
+
 import asyncio
-import os
-from typing import AsyncIterator, Optional, Callable, Union, Dict
-import logging
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from .Audio.ReferenceAudio import ReferenceAudio
-from .Core.TTSPlayer import tts_player
-from .ModelManager import model_manager
-from .Utils.Shared import context
-from .Utils.Language import normalize_language
-
-logger = logging.getLogger(__name__)
-
-_reference_audios: Dict[str, dict] = {}
-SUPPORTED_AUDIO_EXTS = {'.wav', '.flac', '.ogg', '.aiff', '.aif'}
+from .Core.TTSPlayer import SynthesisBusyError
+from .Internal import (
+    clear_reference_audio_cache,
+    load_character,
+    set_reference_audio,
+    stop,
+    start_tts_stream,
+    unload_character,
+)
 
 app = FastAPI()
 
 
 class CharacterPayload(BaseModel):
+    """注册请求中的角色名、服务端模型路径和合成语言。"""
     character_name: str
     onnx_model_dir: str
     language: str
 
 
 class UnloadCharacterPayload(BaseModel):
+    """指定需要释放会话的角色。"""
     character_name: str
 
 
 class ReferenceAudioPayload(BaseModel):
+    """参考音频请求中的服务端文件路径、转写和语言。"""
     character_name: str
     audio_path: str
     audio_text: str
@@ -40,128 +41,90 @@ class ReferenceAudioPayload(BaseModel):
 
 
 class TTSPayload(BaseModel):
+    """合成请求中的角色、文本、分句开关及可选的服务端输出路径。"""
     character_name: str
     text: str
     split_sentence: bool = False
-    save_path: Optional[str] = None
+    save_path: str | None = None
 
 
 @app.post("/load_character")
 def load_character_endpoint(payload: CharacterPayload):
+    """注册角色并返回操作状态。"""
     try:
-        model_manager.load_character(
-            character_name=payload.character_name,
-            model_dir=payload.onnx_model_dir,
-            language=normalize_language(payload.language),
-        )
+        load_character(payload.character_name, payload.onnx_model_dir, payload.language)
         return {"status": "success", "message": f"Character '{payload.character_name}' loaded."}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
 
 @app.post("/unload_character")
 def unload_character_endpoint(payload: UnloadCharacterPayload):
+    """释放角色会话并保留其注册信息。"""
     try:
-        model_manager.remove_character(character_name=payload.character_name)
+        unload_character(payload.character_name)
         return {"status": "success", "message": f"Character '{payload.character_name}' unloaded."}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
 
 @app.post("/set_reference_audio")
 def set_reference_audio_endpoint(payload: ReferenceAudioPayload):
-    ext = os.path.splitext(payload.audio_path)[1].lower()
-    if ext not in SUPPORTED_AUDIO_EXTS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Audio format '{ext}' is not supported. Supported formats: {SUPPORTED_AUDIO_EXTS}",
-        )
-    _reference_audios[payload.character_name] = {
-        'audio_path': payload.audio_path,
-        'audio_text': payload.audio_text,
-        'language': normalize_language(payload.language),
-    }
-    return {"status": "success", "message": f"Reference audio for '{payload.character_name}' set."}
-
-
-def run_tts_in_background(
-        character_name: str,
-        text: str,
-        split_sentence: bool,
-        save_path: Optional[str],
-        chunk_callback: Callable[[Optional[bytes]], None]
-):
+    """验证并设置角色的参考音频，文件不存在或参数无效时返回 400。"""
     try:
-        context.current_speaker = character_name
-        context.current_prompt_audio = ReferenceAudio(
-            prompt_wav=_reference_audios[character_name]['audio_path'],
-            prompt_text=_reference_audios[character_name]['audio_text'],
-            language=_reference_audios[character_name]['language'],
-        )
-        tts_player.start_session(
-            play=False,
-            split=split_sentence,
-            save_path=save_path,
-            chunk_callback=chunk_callback,
-        )
-        tts_player.feed(text)
-        tts_player.end_session()
-        tts_player.wait_for_tts_completion()
-    except Exception as e:
-        logger.error(f"Error in TTS background task: {e}", exc_info=True)
-
-
-async def audio_stream_generator(queue: asyncio.Queue) -> AsyncIterator[bytes]:
-    while True:
-        chunk = await queue.get()
-        if chunk is None:
-            break
-        yield chunk
+        set_reference_audio(payload.character_name, payload.audio_path, payload.audio_text, payload.language)
+    except (ValueError, FileNotFoundError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {"status": "success", "message": f"Reference audio for '{payload.character_name}' set."}
 
 
 @app.post("/tts")
 async def tts_endpoint(payload: TTSPayload):
-    if payload.character_name not in _reference_audios:
-        raise HTTPException(status_code=404, detail="Character not found or reference audio not set.")
+    """流式返回合成的 PCM 数据，缺少参考音频时返回 404，播放器忙碌时返回 409。
 
-    loop = asyncio.get_running_loop()
-    stream_queue: asyncio.Queue[Union[bytes, None]] = asyncio.Queue()
+    沿用现有 audio/wav 响应头。需要 WAV 文件头时可通过 save_path 将结果写到服务端。
+    """
+    try:
+        audio = start_tts_stream(
+            payload.character_name,
+            payload.text,
+            split_sentence=payload.split_sentence,
+            save_path=payload.save_path,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except SynthesisBusyError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
-    def tts_chunk_callback(chunk: Optional[bytes]):
-        loop.call_soon_threadsafe(stream_queue.put_nowait, chunk)
-
-    loop.run_in_executor(
-        None,
-        run_tts_in_background,
-        payload.character_name,
-        payload.text,
-        payload.split_sentence,
-        payload.save_path,
-        tts_chunk_callback
-    )
-
-    return StreamingResponse(audio_stream_generator(stream_queue), media_type="audio/wav")
+    return StreamingResponse(audio, media_type="audio/wav")
 
 
 @app.post("/stop")
-def stop_endpoint():
+async def stop_endpoint():
+    """在线程池中请求停止当前任务，避免阻塞事件循环。"""
     try:
-        tts_player.stop()
+        await asyncio.to_thread(stop)
         return {"status": "success", "message": "TTS stopped."}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
 
 @app.post("/clear_reference_audio_cache")
 def clear_reference_audio_cache_endpoint():
+    """清空参考特征缓存，下一次合成按需提取。"""
     try:
-        ReferenceAudio.clear_cache()
+        clear_reference_audio_cache()
         return {"status": "success", "message": "Reference audio cache cleared."}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
 
-def start_server(host: str = "127.0.0.1", port: int = 8000, workers: int = 1):
+def start_server(host: str = "127.0.0.1", port: int = 8000, workers: int = 1) -> None:
+    """启动 Uvicorn 并阻塞至服务退出。
+
+    host 和 port 指定监听地址，workers 原样传递给 Uvicorn。
+    当前入口直接传入应用实例，使用默认的单进程模式。
+    """
     uvicorn.run(app, host=host, port=port, workers=workers)
 
 

@@ -1,127 +1,57 @@
-# 请严格遵循导入顺序。
-# 1、环境变量。
-import os
-from os import PathLike
+"""提供角色管理、参考音频注册和同步及异步合成的 Python 接口。"""
 
-os.environ["HF_HUB_ENABLE_PROGRESS_BAR"] = "1"
-
-# 2、Logging & Warnings。
+import asyncio
+import json
 import logging
+import os
 import warnings
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
+from importlib import import_module
+from os import PathLike
+from pathlib import Path
+
+from .Audio.ReferenceAudio import ReferenceAudio, ReferenceInput
+from .Core.Config import get_config
+from .Core.Resources import ensure_exists
+from .Core.TTSPlayer import tts_player
+from .ModelManager import model_manager
+from .Utils.Language import normalize_language
+from .PredefinedCharacter import download_chara, CHARA_LANG, CHARA_ALIAS_MAP
 
 warnings.filterwarnings("ignore", category=UserWarning, module="jieba_fast._compat")
 logging.basicConfig(level=logging.INFO, format="%(message)s", datefmt="[%X]")
 logger = logging.getLogger(__name__)
 
-# 3、ONNX。
-import onnxruntime
-
-onnxruntime.set_default_logger_severity(3)
-
-# 导入剩余库。
-
-from pathlib import Path
-import json
-import asyncio
-from typing import AsyncIterator, Optional, Union, Dict
-
-from .Audio.ReferenceAudio import ReferenceAudio
-from .Core.Resources import ensure_exists, Chinese_G2P_DIR, English_G2P_DIR
-from .Core.TTSPlayer import tts_player
-from .ModelManager import model_manager
-from .Utils.Shared import context
-from .Utils.Language import normalize_language
-from .PredefinedCharacter import download_chara, CHARA_LANG, CHARA_ALIAS_MAP
-
-# A module-level private dictionary to store reference audio configurations.
-_reference_audios: Dict[str, dict] = {}
+# 这里只保存参考音频配置，特征存放在独立的 LRU 缓存中。
+_reference_audios: dict[str, ReferenceInput] = {}
 SUPPORTED_AUDIO_EXTS = {'.wav', '.flac', '.ogg', '.aiff', '.aif'}
-
-
-def check_onnx_model_dir(onnx_model_dir: Union[str, os.PathLike]) -> None:
-    """
-    Checks if the directory contains the necessary ONNX model files for Genie TTS (v2 or v2ProPlus).
-    Raises a FileNotFoundError with detailed instructions if validation fails.
-    """
-    model_path = Path(onnx_model_dir)
-
-    # 1. Check if directory exists
-    if not model_path.exists() or not model_path.is_dir():
-        raise FileNotFoundError(f"The model directory '{onnx_model_dir}' does not exist or is not a directory.")
-
-    # 2. Define required files
-    # Base files required by both v2 and v2ProPlus
-    required_base_files = {
-        "t2s_encoder_fp32.bin",
-        "t2s_encoder_fp32.onnx",
-        "t2s_first_stage_decoder_fp32.onnx",
-        "t2s_shared_fp16.bin",
-        "t2s_stage_decoder_fp32.onnx",
-        "vits_fp16.bin",
-        "vits_fp32.onnx"
-    }
-
-    # 3. Get current files in directory
-    existing_files = set(f.name for f in model_path.iterdir() if f.is_file())
-
-    # 4. Validate
-    # We check if the base files exist. If base files are missing, the model is definitely unusable.
-    if not required_base_files.issubset(existing_files):
-        missing = required_base_files - existing_files
-
-        # Construct detailed error message
-        error_msg = (
-            f"\n\n[Genie Error] Invalid ONNX model directory: '{model_path}'\n"
-            "===============================================================\n"
-            f"Missing base files: {', '.join(missing)}\n"
-            "A valid model folder must contain at least the following files.\n"
-            "1. [v2 Base] (Required for all models):\n"
-            "   - t2s_encoder_fp32.bin\n"
-            "   - t2s_encoder_fp32.onnx\n"
-            "   - t2s_first_stage_decoder_fp32.onnx\n"
-            "   - t2s_shared_fp16.bin\n"
-            "   - t2s_stage_decoder_fp32.onnx\n"
-            "   - vits_fp16.bin\n"
-            "   - vits_fp32.onnx\n"
-            "2. [v2ProPlus Additions] (Required for v2pp features):\n"
-            "   - prompt_encoder_fp16.bin\n"
-            "   - prompt_encoder_fp32.onnx\n"
-            "===============================================================\n"
-        )
-        raise FileNotFoundError(error_msg)
 
 
 def load_character(
         character_name: str,
-        onnx_model_dir: Union[str, PathLike],
+        onnx_model_dir: str | PathLike[str],
         language: str,
 ) -> None:
-    """
-    Loads a character model from an ONNX model directory.
+    """从 ONNX 目录注册角色。
 
-    Args:
-        character_name (str): The name to assign to the loaded character.
-        onnx_model_dir (str | PathLike): The directory path containing the ONNX model files.
-        language (str): The language of the character model.
+    character_name 为大小写不敏感的角色名，onnx_model_dir 为模型目录，
+    language 为合成语言。低内存模式在首次合成时加载会话，常规模式立即加载。
+    语言无效时抛出 ValueError，缺少资源或角色文件时抛出 FileNotFoundError。
     """
-    check_onnx_model_dir(onnx_model_dir)
-
     language = normalize_language(language)
     if language not in ['Japanese', 'English', 'Chinese', 'Hybrid-Chinese-English', 'Korean']:
         raise ValueError('Unknown language')
 
-    if language == 'Chinese':
-        ensure_exists(Chinese_G2P_DIR, "Chinese_G2P_DIR")
-    elif language == 'English':
-        ensure_exists(English_G2P_DIR, "English_G2P_DIR")
-    elif language == 'Hybrid-Chinese-English':
-        ensure_exists(Chinese_G2P_DIR, "Chinese_G2P_DIR")
-        ensure_exists(English_G2P_DIR, "English_G2P_DIR")
+    config = get_config()
+    if language in ('Chinese', 'Hybrid-Chinese-English'):
+        ensure_exists(config.chinese_g2p_dir, "Chinese_G2P_DIR")
+    if language in ('English', 'Hybrid-Chinese-English'):
+        ensure_exists(config.english_g2p_dir, "English_G2P_DIR")
 
-    model_path: str = os.fspath(onnx_model_dir)
     model_manager.load_character(
         character_name=character_name,
-        model_dir=model_path,
+        model_dir=os.fspath(onnx_model_dir),
         language=language,
     )
 
@@ -129,12 +59,7 @@ def load_character(
 def unload_character(
         character_name: str,
 ) -> None:
-    """
-    Unloads a previously loaded character model to free up resources.
-
-    Args:
-        character_name (str): The name of the character to unload.
-    """
+    """释放指定角色的推理会话。下次合成时可以从注册目录重新加载。"""
     model_manager.remove_character(
         character_name=character_name,
     )
@@ -142,52 +67,49 @@ def unload_character(
 
 def set_reference_audio(
         character_name: str,
-        audio_path: Union[str, PathLike],
+        audio_path: str | PathLike[str],
         audio_text: str,
-        language: str = None,
+        language: str | None = None,
 ) -> None:
-    """
-    Sets the reference audio for a character to be used for voice cloning.
+    """验证参考音频并将其配置关联到角色。
 
-    This must be called for a character before using 'tts' or 'tts_async'.
+    参数：
+        character_name: 大小写不敏感的角色名。
+        audio_path: 参考音频文件路径。
+        audio_text: 与参考音频对应的转写。
+        language: 参考转写的语言。省略时使用角色注册的语言。
 
-    Args:
-        character_name (str): The name of the character.
-        audio_path (str | PathLike): The file path to the reference audio (e.g., a WAV file).
-        audio_text (str): The transcript of the reference audio.
-        language (str): The language of the reference audio.
+    特征提取成功后才替换原有配置。格式或语言无效时抛出 ValueError。
     """
-    audio_path: str = os.fspath(audio_path)
+    audio_path = Path(audio_path)
 
     # 检查文件后缀是否支持
-    ext = os.path.splitext(audio_path)[1].lower()
+    ext = audio_path.suffix.lower()
     if ext not in SUPPORTED_AUDIO_EXTS:
-        logger.error(
-            f"Audio format '{ext}' is not supported. Only the following formats are supported: {SUPPORTED_AUDIO_EXTS}"
+        raise ValueError(
+            f"Unsupported audio format {ext!r}. Supported formats: {', '.join(sorted(SUPPORTED_AUDIO_EXTS))}."
         )
-        return
 
     if language is None:
-        gsv_model = model_manager.get(character_name)
-        if gsv_model:
-            language = gsv_model.LANGUAGE
-        else:
+        character = model_manager.get_character(character_name)
+        if character is None:
             raise ValueError('No language specified')
+        language = character.language
     language = normalize_language(language)
     if language not in ['Japanese', 'English', 'Chinese', 'Hybrid-Chinese-English', 'Korean']:
         raise ValueError('Unknown language')
 
-    _reference_audios[character_name] = {
-        'audio_path': audio_path,
-        'audio_text': audio_text,
-        'language': language,
-    }
-    # print(_reference_audios[character_name])
-    context.current_prompt_audio = ReferenceAudio(
-        prompt_wav=audio_path,
-        prompt_text=audio_text,
-        language=language,
-    )
+    reference = ReferenceInput(str(Path(audio_path).resolve()), audio_text, language)
+    reference.load()
+    _reference_audios[character_name.lower()] = reference
+
+
+def get_reference_input(character_name: str) -> ReferenceInput:
+    """取得角色的参考音频配置。尚未设置时抛出 ValueError。"""
+    try:
+        return _reference_audios[character_name.lower()]
+    except KeyError as error:
+        raise ValueError("Please call 'set_reference_audio' first to set the reference audio.") from error
 
 
 async def tts_async(
@@ -195,71 +117,63 @@ async def tts_async(
         text: str,
         play: bool = False,
         split_sentence: bool = False,
-        save_path: Union[str, PathLike, None] = None,
+        save_path: str | PathLike[str] | None = None,
 ) -> AsyncIterator[bytes]:
+    """异步合成并逐段产出单声道 16 位小端 PCM 字节。
+
+    参数：
+        character_name: 已设置参考音频的角色名。
+        text: 待合成文本。
+        play: 是否同时在本机播放。
+        split_sentence: 是否先按句切分文本，默认关闭。
+        save_path: 可选的 WAV 写入路径。
+
+    共享播放器忙碌时抛出 SynthesisBusyError。主动关闭已经开始迭代的音频流时会取消合成。
     """
-    Asynchronously generates speech from text and yields audio chunks.
+    async with aclosing(start_tts_stream(character_name, text, play, split_sentence, save_path)) as audio:
+        async for chunk in audio:
+            yield chunk
 
-    This function returns an async iterator that provides the audio data in
-    real-time as it's being generated.
 
-    Args:
-        character_name (str): The name of the character to use for synthesis.
-        text (str): The text to be synthesized into speech.
-        play (bool, optional): If True, plays the audio as it's generated. Defaults to False.
-        split_sentence (bool, optional): If True, splits the text into sentences for synthesis. Defaults to False.
-        save_path (str | PathLike | None, optional): If provided, saves the generated audio to this file path. Defaults to None.
+def start_tts_stream(
+    character_name: str,
+    text: str,
+    play: bool = False,
+    split_sentence: bool = False,
+    save_path: str | PathLike[str] | None = None,
+) -> AsyncGenerator[bytes, None]:
+    """提交共享播放器任务，并将后台回调桥接到当前事件循环。
 
-    Yields:
-        bytes: A chunk of the generated audio data.
-
-    Raises:
-        ValueError: If 'set_reference_audio' has not been called for the character.
+    参数与 tts_async 一致。提交在返回前完成，调用方可在发送流式响应前处理忙碌或参数错误。
     """
-    if character_name not in _reference_audios:
-        raise ValueError("Please call 'set_reference_audio' first to set the reference audio.")
-
-    if save_path:
-        save_path = os.fspath(save_path)
-        parent_dir = os.path.dirname(save_path)
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-
-    # 1. 创建 asyncio 队列和获取当前事件循环
-    stream_queue: asyncio.Queue[Union[bytes, None]] = asyncio.Queue()
+    reference = get_reference_input(character_name)
+    stream_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
     loop = asyncio.get_running_loop()
 
-    # 2. 定义回调函数，用于在线程和 asyncio 之间安全地传递数据
-    def tts_chunk_callback(c: Optional[bytes]):
-        """This callback is called from the TTS worker thread."""
-        loop.call_soon_threadsafe(stream_queue.put_nowait, c)
+    def on_chunk(chunk: bytes | None) -> None:
+        """将工作线程产出的 PCM 或流结束标记放入异步队列。"""
+        loop.call_soon_threadsafe(stream_queue.put_nowait, chunk)
 
-    # 设置 TTS 上下文
-    context.current_speaker = character_name
-    context.current_prompt_audio = ReferenceAudio(
-        prompt_wav=_reference_audios[character_name]['audio_path'],
-        prompt_text=_reference_audios[character_name]['audio_text'],
-        language=_reference_audios[character_name]['language'],
-    )
-
-    # 3. 使用新的回调接口启动 TTS 会话
-    tts_player.start_session(
+    job = tts_player.submit(
+        character_name, reference, text,
         play=play,
         split=split_sentence,
-        save_path=save_path,
-        chunk_callback=tts_chunk_callback,
+        save_path=Path(save_path) if save_path else None,
+        on_chunk=on_chunk,
     )
 
-    # 馈送文本并通知会话结束
-    tts_player.feed(text)
-    tts_player.end_session()
+    async def read_audio() -> AsyncGenerator[bytes, None]:
+        """读取异步队列，在关闭时通知后台任务取消。"""
+        try:
+            while (chunk := await stream_queue.get()) is not None:
+                yield chunk
+            job.wait()
+        finally:
+            if not job.done.is_set():
+                job.cancelled.set()
+                await asyncio.to_thread(job.done.wait)
 
-    # 4. 从队列中异步读取数据并产生
-    while True:
-        chunk = await stream_queue.get()
-        if chunk is None:
-            break
-        yield chunk
+    return read_audio()
 
 
 def tts(
@@ -267,79 +181,50 @@ def tts(
         text: str,
         play: bool = False,
         split_sentence: bool = True,
-        save_path: Union[str, PathLike, None] = None,
+        save_path: str | PathLike[str] | None = None,
 ) -> None:
-    """
-    Synchronously generates speech from text.
+    """同步合成，等待音频生成和 WAV 写入结束。
 
-    This is a blocking function that will not return until the entire TTS
-    process is complete.
-
-    Args:
-        character_name (str): The name of the character to use for synthesis.
-        text (str): The text to be synthesized into speech.
-        play (bool, optional): If True, plays the audio.
-        split_sentence (bool, optional): If True, splits the text into sentences for synthesis.
-        save_path (str | PathLike | None, optional): If provided, saves the generated audio to this file path. Defaults to None.
+    参数与 tts_async 一致，默认按句切分。启用播放时，可调用
+    wait_for_playback_done 等待扬声器播放完毕。
     """
-    if character_name not in _reference_audios:
-        logger.error("Please call 'set_reference_audio' first to set the reference audio.")
+    try:
+        reference = get_reference_input(character_name)
+    except ValueError as error:
+        logger.error("%s", error)
         return
 
-    if save_path:
-        save_path = os.fspath(save_path)
-        parent_dir = os.path.dirname(save_path)
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-
-    context.current_speaker = character_name
-    context.current_prompt_audio = ReferenceAudio(
-        prompt_wav=_reference_audios[character_name]['audio_path'],
-        prompt_text=_reference_audios[character_name]['audio_text'],
-        language=_reference_audios[character_name]['language'],
-    )
-
-    tts_player.start_session(
+    job = tts_player.submit(
+        character_name, reference, text,
         play=play,
         split=split_sentence,
-        save_path=save_path,
+        save_path=Path(save_path) if save_path else None,
     )
-    tts_player.feed(text)
-    tts_player.end_session()
-    tts_player.wait_for_tts_completion()
+    job.wait()
 
 
 def wait_for_playback_done() -> None:
-    """
-    Wait until all TTS tasks have finished processing and playback has fully completed.
-    """
+    """等待当前共享播放器的合成、写入和播放结束。"""
     tts_player.wait_for_playback_done()
 
 
 def stop() -> None:
-    """
-    Stops the currently playing text-to-speech audio.
-    """
+    """请求停止当前共享播放器的合成和播放，等待前后台状态清理。"""
     tts_player.stop()
 
 
 def convert_to_onnx(
-        torch_ckpt_path: Union[str, PathLike],
-        torch_pth_path: Union[str, PathLike],
-        output_dir: Union[str, PathLike],
+        torch_ckpt_path: str | PathLike[str],
+        torch_pth_path: str | PathLike[str],
+        output_dir: str | PathLike[str],
 ) -> None:
-    """
-    Converts PyTorch model checkpoints to the ONNX format.
+    """将原始 GPT-SoVITS 检查点离线转换为 ONNX。
 
-    This function requires PyTorch to be installed.
-
-    Args:
-        torch_ckpt_path (str | PathLike): The path to the T2S model (.ckpt) file.
-        torch_pth_path (str | PathLike): The path to the VITS model (.pth) file.
-        output_dir (str | PathLike): The directory where the ONNX models will be saved.
+    torch_ckpt_path 是 T2S 的 .ckpt 文件，torch_pth_path 是 VITS 的 .pth 文件，
+    output_dir 是输出目录。只在调用转换时检查 PyTorch 依赖。
     """
     try:
-        import torch
+        import_module("torch")
     except ImportError:
         logger.error("❌ PyTorch is not installed. Please run `pip install torch` first.")
         return
@@ -358,16 +243,12 @@ def convert_to_onnx(
 
 
 def clear_reference_audio_cache() -> None:
-    """
-    Clears the cache of reference audio data.
-    """
+    """清除缓存的参考特征。各角色登记的参考音频配置可继续使用。"""
     ReferenceAudio.clear_cache()
 
 
 def load_predefined_character(character_name: str) -> None:
-    """
-    Download and load a predefined character model for TTS inference.
-    """
+    """下载并注册内置角色，同时设置随角色提供的默认参考音频。"""
     character_name = character_name.lower().strip()
     if character_name not in CHARA_ALIAS_MAP:
         logger.error(f"No predefined character model found for {character_name}")
@@ -375,24 +256,15 @@ def load_predefined_character(character_name: str) -> None:
     character_name = CHARA_ALIAS_MAP[character_name]
 
     save_path = download_chara(character_name)
-    model_manager.load_character(
+    load_character(
         character_name=character_name,
-        model_dir=os.path.join(save_path, 'tts_models'),
+        onnx_model_dir=os.path.join(save_path, 'tts_models'),
         language=CHARA_LANG[character_name],
     )
 
     with open(os.path.join(save_path, "prompt_wav.json"), "r", encoding="utf-8") as f:
-        prompt_wav_dict: Dict[str, Dict[str, str]] = json.load(f)
+        prompt_wav_dict: dict[str, dict[str, str]] = json.load(f)
 
     audio_text = prompt_wav_dict["Normal"]["text"]
     audio_path = os.path.join(save_path, "prompt_wav", prompt_wav_dict["Normal"]["wav"])
-    _reference_audios[character_name] = {
-        'audio_path': audio_path,
-        'audio_text': audio_text,
-        'language': CHARA_LANG[character_name],
-    }
-    context.current_prompt_audio = ReferenceAudio(
-        prompt_wav=audio_path,
-        prompt_text=audio_text,
-        language=CHARA_LANG[character_name],
-    )
+    set_reference_audio(character_name, audio_path, audio_text, CHARA_LANG[character_name])

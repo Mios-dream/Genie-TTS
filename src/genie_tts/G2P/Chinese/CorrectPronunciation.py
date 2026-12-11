@@ -2,10 +2,10 @@ import os
 import pickle
 from typing import List, Dict, Any, Union
 
-from ...Core.Resources import Chinese_G2P_DIR
+from ...Core.Config import get_config
 
 # 常量定义
-DEFAULT_CACHE_PATH = os.path.join(Chinese_G2P_DIR, "polyphonic.pickle")
+DEFAULT_CACHE_PATH = os.path.join(get_config().chinese_g2p_dir, "polyphonic.pickle")
 
 
 class PolyphonicDictManager:

@@ -1,17 +1,17 @@
 import numpy as np
 import re
 from typing import Tuple, Literal
+from tokenizers import Encoding
+from .Core.Config import get_config
 from .Utils.Constants import BERT_FEATURE_DIM
 from .ModelManager import model_manager
+from .Core.SplitRoberta import SplitRoberta
 
 
-# 不同的 RoBERTa ONNX 导出结果，输入名可能并不完全一致
-# （例如有些需要 token_type_ids，有些接受 repeats）。
-# 这里改成动态构造输入，避免假设只有一种固定导出签名。
-def _build_roberta_inputs(encoded, word2ph: list[int]) -> dict[str, np.ndarray]:
+def _build_roberta_inputs(encoded: Encoding, word2ph: list[int], input_names: set[str]) -> dict[str, np.ndarray]:
+    """按 ONNX 模型导出的输入名组织 tokenizer 张量及可选的音素对齐张量。"""
     input_ids = np.array([encoded.ids], dtype=np.int64)
     attention_mask = np.array([encoded.attention_mask], dtype=np.int64)
-    input_names = {inp.name for inp in model_manager.roberta_model.get_inputs()}
 
     ort_inputs: dict[str, np.ndarray] = {}
     if "input_ids" in input_names:
@@ -111,7 +111,7 @@ def get_phones_and_bert(prompt_text: str, language: str = 'japanese') -> Tuple[n
     return phones_seq, text_bert
 
 def _get_phones_and_bert_pure_lang(prompt_text: str, language: str = 'japanese') -> Tuple[np.ndarray, np.ndarray]:
-    """获取 phones 序列和 bert 特征，不考虑混合语言问题"""
+    """生成单一语言的音素及对应文本特征，中文路径按配置使用 RoBERTa。"""
 
     if language.lower() == 'english':
         from .G2P.English.EnglishG2P import english_to_phones
@@ -120,16 +120,28 @@ def _get_phones_and_bert_pure_lang(prompt_text: str, language: str = 'japanese')
     elif language.lower() == 'chinese':
         from .G2P.Chinese.ChineseG2P import chinese_to_phones
         text_clean, _, phones, word2ph = chinese_to_phones(prompt_text)
-        if model_manager.load_roberta_model():
-            # 原路径默认只存在一种固定的 RoBERTa 输入/输出布局。
-            # 这里对 ONNX 输入和输出都做归一化处理，
-            # 让中文韵律修复可以兼容多种导出的 RoBERTa 变体。
-            encoded = model_manager.roberta_tokenizer.encode(text_clean)
-            ort_inputs = _build_roberta_inputs(encoded, word2ph)
-            outputs = model_manager.roberta_model.run(None, ort_inputs)
-            text_bert = _expand_roberta_output(outputs[0], word2ph, len(phones))
-        else:
-            text_bert = np.zeros((len(phones), BERT_FEATURE_DIM), dtype=np.float32)
+        config = get_config()
+        with model_manager.roberta_lock:
+            if model_manager.load_roberta_model():
+                # 不同导出可能接受 repeats，也可能需要在运行后展开到音素维度。
+                try:
+                    model = model_manager.roberta_model
+                    input_names = set(model.input_names) if isinstance(model, SplitRoberta) else {
+                        item.name for item in model.get_inputs()
+                    }
+                    encoded = model_manager.roberta_tokenizer.encode(text_clean)
+                    ort_inputs = _build_roberta_inputs(encoded, word2ph, input_names)
+                    outputs = model.run(None, ort_inputs)
+                    text_bert = _expand_roberta_output(outputs[0], word2ph, len(phones))
+                finally:
+                    if config.low_memory_mode and not isinstance(
+                        model_manager.roberta_model, SplitRoberta
+                    ):
+                        model_manager.unload_roberta_model()
+            else:
+                if config.require_bert:
+                    raise RuntimeError("Chinese RoBERTa features were requested but the model could not be loaded.")
+                text_bert = np.zeros((len(phones), BERT_FEATURE_DIM), dtype=np.float32)
     elif language.lower() == 'korean':
         from .G2P.Korean.KoreanG2P import korean_to_phones
         phones = korean_to_phones(prompt_text)

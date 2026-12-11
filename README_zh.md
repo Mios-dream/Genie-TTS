@@ -64,22 +64,15 @@ pip install genie-tts
 
 ## 📥 预训练模型
 
-首次运行 GENIE 时，需要下载资源文件（**~391MB**）。您可以按照库的提示自动下载。
-
-> 或者，您可以从 [HuggingFace](https://huggingface.co/High-Logic/Genie/tree/main/GenieData) 手动下载文件并将其放置在本地文件夹中。然后在导入库
-**之前** 设置 `GENIE_DATA_DIR` 环境变量：
+首次使用 GENIE 需要准备资源文件（**约 391 MB**）。可使用下方的下载函数，或从 [HuggingFace](https://huggingface.co/High-Logic/Genie/tree/main/GenieData) 下载到本地，并在加载角色前指定路径。
 
 ```python
-import os
-
-# 设置手动下载的资源文件路径
-# 注意：请在导入 genie_tts 之前执行此操作
-os.environ["GENIE_DATA_DIR"] = r"C:\path\to\your\GenieData"
-
 import genie_tts as genie
 
-# 库现在将从指定目录加载资源
+genie.initialize(data_dir=r"C:\path\to\your\GenieData")
 ```
+
+旧脚本仍可在首次推理前通过 `GENIE_DATA_DIR` 指定资源路径。需要更换配置时，请重启进程或 Notebook 内核。
 
 如果你想启用**仅用于中文推理**、用于改善中文韵律的可选 Chinese RoBERTa 文本特征，也可以这样下载：
 
@@ -116,7 +109,7 @@ https://huggingface.co/High-Logic/Genie/tree/main/CharacterModels)**
 import genie_tts as genie
 import time
 
-# 首次运行时自动下载所需文件
+# 首次使用时下载预定义角色
 genie.load_predefined_character('mika')
 
 genie.tts(

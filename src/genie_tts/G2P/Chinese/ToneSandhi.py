@@ -301,10 +301,12 @@ class ToneSandhi:
         assert len(sub_finals_list) == len(seg)
         merge_last = [False] * len(seg)
         for i, (word, pos) in enumerate(seg):
+            previous = sub_finals_list[i - 1] if i else []
+            current = sub_finals_list[i]
             if (
-                    i - 1 >= 0
-                    and sub_finals_list[i - 1][-1][-1] == "3"
-                    and sub_finals_list[i][0][-1] == "3"
+                    previous and current
+                    and previous[-1].endswith("3")
+                    and current[0].endswith("3")
                     and not merge_last[i - 1]
             ):
                 # if the last word is reduplication, not merge, because reduplication need to be _neural_sandhi

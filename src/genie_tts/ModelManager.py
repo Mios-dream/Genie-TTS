@@ -1,14 +1,11 @@
-"""
-不再新建 .bin 文件。
-修改后内存: 6448 MB
-修改前内存: 5952 MB
-"""
+"""管理角色模型文件、ONNX Runtime 会话及其缓存。"""
 
-import gc
 import logging
 import os
+import threading
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Tuple
+from pathlib import Path
+from typing import Optional, List, Tuple
 
 import numpy as np
 import onnx
@@ -16,7 +13,9 @@ import onnxruntime
 from onnxruntime import InferenceSession
 from tokenizers import Tokenizer
 
-from .Core.Resources import (HUBERT_MODEL_DIR, SV_MODEL, ROBERTA_MODEL_DIR)
+from .Core.Config import get_config
+from .Core.Resources import ensure_exists
+from .Core.SplitRoberta import SplitRoberta
 from .Utils.Utils import LRUCacheDict
 
 onnxruntime.set_default_logger_severity(3)
@@ -24,12 +23,14 @@ logger = logging.getLogger(__name__)
 
 
 class GSVModelFile:
+    """角色目录中模型文件和运行时优化文件的统一命名。"""
+    T2S_ENCODER_WEIGHT_FP32 = "t2s_encoder_fp32.bin"
     T2S_ENCODER_FP32: str = 't2s_encoder_fp32.onnx'
 
     T2S_FIRST_STAGE_DECODER_FP32: str = 't2s_first_stage_decoder_fp32.onnx'
-    T2S_FIRST_STAGE_DECODER_FP16: str = 't2s_first_stage_decoder_fp16.onnx'
+    T2S_FIRST_STAGE_DECODER_INT8: str = 't2s_first_stage_decoder_int8.onnx'
     T2S_STAGE_DECODER_FP32: str = 't2s_stage_decoder_fp32.onnx'
-    T2S_STAGE_DECODER_FP16: str = 't2s_stage_decoder_fp16.onnx'
+    T2S_STAGE_DECODER_INT8: str = 't2s_stage_decoder_int8.onnx'
     T2S_DECODER_WEIGHT_FP16: str = 't2s_shared_fp16.bin'
 
     VITS_FP32: str = 'vits_fp32.onnx'
@@ -38,16 +39,34 @@ class GSVModelFile:
     PROMPT_ENCODER: str = 'prompt_encoder_fp32.onnx'
     PROMPT_ENCODER_WEIGHT_FP16: str = 'prompt_encoder_fp16.bin'
 
-    HUBERT_MODEL = os.path.join(HUBERT_MODEL_DIR, "chinese-hubert-base.onnx")
-    HUBERT_MODEL_WEIGHT_FP16 = os.path.join(HUBERT_MODEL_DIR, "chinese-hubert-base_weights_fp16.bin")
+    T2S_DECODER_WEIGHT_FP32: str = 't2s_shared_fp32.bin'
+    VITS_WEIGHT_FP32: str = 'vits_fp32.bin'
+    PROMPT_ENCODER_WEIGHT_FP32: str = 'prompt_encoder_fp32.bin'
 
-    ROBERTA_MODEL = os.path.join(ROBERTA_MODEL_DIR, 'RoBERTa.onnx')
-    ROBERTA_TOKENIZER = os.path.join(ROBERTA_MODEL_DIR, 'roberta_tokenizer')
+    @staticmethod
+    def preoptimized_vits_name() -> str:
+        """返回当前 ONNX Runtime 版本对应的声码器优化图名称。"""
+        return f"vits_fp32_cpu_ort_{onnxruntime.__version__}.onnx"
+
+    @staticmethod
+    def preoptimized_decoder_name(int8_name: str) -> str:
+        """返回当前 ONNX Runtime 版本对应的 INT8 解码图名称。"""
+        return f"{os.path.splitext(int8_name)[0]}_cpu_ort_{onnxruntime.__version__}.onnx"
+
+    @staticmethod
+    def preoptimized_decoder_weights() -> str:
+        """返回优化解码图共享权重的文件名称。"""
+        return f"t2s_int8_shared_cpu_ort_{onnxruntime.__version__}.bin"
+
+    @staticmethod
+    def append_kv_decoder_name() -> str:
+        """返回原地 KV 解码图名称。"""
+        return f"t2s_stage_decoder_int8_append_kv_cpu_ort_{onnxruntime.__version__}.onnx"
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class GSVModel:
-    LANGUAGE: str
+    """已经打开的角色推理会话集合。"""
     T2S_ENCODER: InferenceSession
     T2S_FIRST_STAGE_DECODER: InferenceSession
     T2S_STAGE_DECODER: InferenceSession
@@ -56,38 +75,67 @@ class GSVModel:
     PROMPT_ENCODER_PATH: Optional[str] = None
 
 
-# 去重候选目录，同时保留搜索顺序，避免重复扫描相同路径。
-def _unique_paths(paths: List[str]) -> List[str]:
-    result: List[str] = []
-    seen: set[str] = set()
-    for path in paths:
-        normalized = os.path.normpath(path)
-        if normalized in seen:
-            continue
-        seen.add(normalized)
-        result.append(normalized)
-    return result
+@dataclass(frozen=True, slots=True)
+class Character:
+    """角色的轻量注册信息，不持有 ONNX Runtime 会话。"""
+    directory: Path
+    language: str
+    prompt_encoder_path: Path | None
+
+    @classmethod
+    def from_directory(cls, directory: str, language: str) -> "Character":
+        """校验角色目录并创建注册信息。"""
+        path = Path(directory).resolve()
+        files = GSVModelFile
+        required = (
+            files.T2S_ENCODER_FP32,
+            files.T2S_ENCODER_WEIGHT_FP32,
+            files.T2S_FIRST_STAGE_DECODER_FP32,
+            files.T2S_STAGE_DECODER_FP32,
+            files.VITS_FP32,
+        )
+        missing = [name for name in required if not (path / name).is_file()]
+        alternatives = (
+            (files.T2S_DECODER_WEIGHT_FP32, files.T2S_DECODER_WEIGHT_FP16),
+            (files.VITS_WEIGHT_FP32, files.VITS_WEIGHT_FP16),
+        )
+        for names in alternatives:
+            if not any((path / name).is_file() for name in names):
+                missing.append(" or ".join(names))
+        if missing:
+            raise FileNotFoundError(f"Invalid voice model directory {path}: missing {', '.join(missing)}")
+        prompt_encoder = path / GSVModelFile.PROMPT_ENCODER
+        return cls(path, language, prompt_encoder if prompt_encoder.is_file() else None)
 
 
-# 原实现假设 RoBERTa 资源始终采用固定本地目录布局
-# （RoBERTa.onnx + roberta_tokenizer/tokenizer.json）。
-# 这里保留这套旧布局优先级，同时补充对 Hugging Face ONNX 目录布局的搜索，
-# 这样既不破坏旧用法，也能兼容新的导出结果。
-def candidate_roberta_dirs(base_dir: str = ROBERTA_MODEL_DIR) -> List[str]:
+def candidate_roberta_dirs(base_dir: str) -> List[str]:
+    """按配置目录、同级 RoBERTa 目录的顺序返回去重后的候选路径。"""
     dirs = [base_dir]
     genie_data_dir = os.path.dirname(os.path.normpath(base_dir))
     if os.path.isdir(genie_data_dir):
         for entry in os.scandir(genie_data_dir):
             if entry.is_dir() and "roberta" in entry.name.lower():
                 dirs.append(entry.path)
-    return _unique_paths(dirs)
+    return list(dict.fromkeys(map(os.path.normpath, dirs)))
 
 
-# 同时解析模型文件和 tokenizer 路径。
-# 这是因为较新的 ONNX 导出结果可能使用 model.onnx / model_fp16.onnx
-# + tokenizer.json，而不是原先写死的 RoBERTa.onnx + roberta_tokenizer 布局。
-def resolve_roberta_assets(base_dir: str = ROBERTA_MODEL_DIR) -> Tuple[Optional[str], Optional[str]]:
-    model_names = ("RoBERTa.onnx", "model.onnx", "model_fp16.onnx")
+def resolve_roberta_assets(base_dir: str, variant: str) -> Tuple[Optional[str], Optional[str]]:
+    """在同一候选目录中配对模型图和 tokenizer，兼容 Genie 与 Hugging Face 布局。
+
+    分段变体返回 JSON 清单路径。找不到配对文件时返回两个 None。
+    """
+    model_names_by_variant = {
+        "fp32": ("RoBERTa.onnx", "model.onnx", "model_fp16.onnx"),
+        "fp32-external": ("model_fp32_external.onnx",),
+        "fp32-split": ("model_fp32_split.json",),
+        "fp16": ("model_fp16.onnx", "RoBERTa.onnx", "model.onnx"),
+        "int8": ("model_int8.onnx",),
+    }
+    if variant.startswith("int8-layers-"):
+        layer_suffix = variant.removeprefix("int8-layers-").replace("-", "_")
+        model_names = (f"model_int8_layers_{layer_suffix}.onnx",)
+    else:
+        model_names = model_names_by_variant[variant]
     tokenizer_rel_paths = (
         os.path.join("roberta_tokenizer", "tokenizer.json"),
         "tokenizer.json",
@@ -98,7 +146,7 @@ def resolve_roberta_assets(base_dir: str = ROBERTA_MODEL_DIR) -> Tuple[Optional[
             (os.path.join(directory, name) for name in model_names if os.path.isfile(os.path.join(directory, name))),
             None,
         )
-        if model_path is None and os.path.isdir(directory):
+        if model_path is None and variant in {"fp32", "fp16"} and os.path.isdir(directory):
             fallback_onnx = sorted(
                 entry.path
                 for entry in os.scandir(directory)
@@ -126,10 +174,7 @@ def load_session_with_fp16_conversion(
         providers: List[str],
         sess_options: Optional[onnxruntime.SessionOptions] = None
 ) -> InferenceSession:
-    """
-    通用函数：读取 ONNX 和 FP16 权重文件，在内存中将权重转换为 FP32，
-    注入到 ONNX 模型中并加载 InferenceSession，不产生临时文件。
-    """
+    """把 FP16 外置权重转换为内存中的 FP32 ONNX 会话。"""
     if not os.path.exists(onnx_path):
         raise FileNotFoundError(f"ONNX Model not found: {onnx_path}")
     if not os.path.exists(fp16_bin_path):
@@ -166,53 +211,74 @@ def load_session_with_fp16_conversion(
             del tensor.external_data[:]
             tensor.data_location = onnx.TensorProto.DEFAULT
 
-    try:
-        session = InferenceSession(
-            model_proto.SerializeToString(),
-            providers=providers,
-            sess_options=sess_options
-        )
-        return session
-    except Exception as e:
-        logger.error(f"Failed to load in-memory model {os.path.basename(onnx_path)}: {e}")
-        raise e
+    return InferenceSession(
+        model_proto.SerializeToString(),
+        providers=providers,
+        sess_options=sess_options,
+    )
+
+
+def create_session_options() -> onnxruntime.SessionOptions:
+    """按固定配置创建所有 ONNX Runtime 会话共用的选项。"""
+    config = get_config()
+    options = onnxruntime.SessionOptions()
+    options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
+    options.intra_op_num_threads = config.ort_intra_op_threads
+    options.inter_op_num_threads = 1
+    if config.low_memory_mode:
+        options.add_session_config_entry("session.disable_prepacking", "1")
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        options.enable_cpu_mem_arena = False
+        options.enable_mem_pattern = False
+    return options
 
 
 class ModelManager:
-    def __init__(self):
-        capacity_str = os.getenv('Max_Cached_Character_Models', '3')
-        self.character_to_model: Dict[str, Dict[str, Optional[InferenceSession]]] = LRUCacheDict(
-            capacity=int(capacity_str)
-        )
-        self.character_to_language: Dict[str, str] = {}
-        self.character_model_paths: Dict[str, str] = {}
+    """管理角色注册、按需加载和有界的角色会话缓存。"""
+
+    def __init__(self) -> None:
+        """初始化轻量注册表和资源锁。"""
+        self._characters: dict[str, Character] = {}
+        self._models: LRUCacheDict | None = None
+        self._character_lock = threading.Lock()
         self.providers = ["CPUExecutionProvider"]
 
-        self.cn_hubert: Optional[InferenceSession] = None
-        self.speaker_verification_model: Optional[InferenceSession] = None
-        self.roberta_model: Optional[InferenceSession] = None
+        self.roberta_model: Optional[InferenceSession | SplitRoberta] = None
         self.roberta_tokenizer: Optional[Tokenizer] = None
+        self.roberta_lock = threading.RLock()
 
     def load_roberta_model(self) -> bool:
-        # 将原来的“固定路径加载”替换为“先解析资源路径再加载”。
-        # 这样历史本地目录布局和 Hugging Face ONNX 布局都能正常工作。
+        """按配置加载 RoBERTa，已加载的会话直接复用。
+
+        调用方须持有 roberta_lock。指定的分段或 INT8 等专用变体缺少资源时
+        抛出 FileNotFoundError，会话创建失败时记录日志并返回 False。
+        """
         if self.roberta_model is not None and self.roberta_tokenizer is not None:
             return True
 
-        model_path, tokenizer_path = resolve_roberta_assets()
+        config = get_config()
+        directory = str(config.roberta_model_dir)
+        variant = config.roberta_variant
+        model_path, tokenizer_path = resolve_roberta_assets(directory, variant)
         if not model_path or not tokenizer_path:
+            if variant in {"fp32-external", "fp32-split", "int8"} or variant.startswith("int8-layers-"):
+                raise FileNotFoundError(
+                    f"roberta_variant={variant} requires its matching ONNX file. "
+                    "Prepare it with genie_tts.Converter.quantize_t2s."
+                )
             logger.warning(
                 "RoBERTa assets not found. Looked under: %s",
-                ", ".join(candidate_roberta_dirs()),
+                ", ".join(candidate_roberta_dirs(directory)),
             )
             return False
 
         try:
-            self.roberta_model = onnxruntime.InferenceSession(
-                model_path,
-                providers=self.providers,
-            )
-            self.roberta_tokenizer = Tokenizer.from_file(tokenizer_path)
+            tokenizer = Tokenizer.from_file(tokenizer_path)
+            if model_path.endswith("model_fp32_split.json"):
+                self.roberta_model = SplitRoberta(model_path, create_session_options())
+            else:
+                self.roberta_model = self._open_session(Path(model_path))
+            self.roberta_tokenizer = tokenizer
             logger.info("Successfully loaded RoBERTa model from %s", model_path)
             return True
         except Exception as e:
@@ -222,173 +288,203 @@ class ModelManager:
             )
         return False
 
-    def load_sv_model(self, model_path: str = SV_MODEL) -> bool:
-        if self.speaker_verification_model is not None:
-            return True
-        try:
-            self.speaker_verification_model = onnxruntime.InferenceSession(
-                model_path,
-                providers=self.providers,
-            )
-            logger.info(f"Successfully loaded Speaker Verification model.")
-            return True
-        except Exception as e:
-            logger.error(
-                f"Error: Failed to load ONNX model '{SV_MODEL}'.\n"
-                f"Details: {e}"
-            )
-        return False
+    def unload_roberta_model(self) -> None:
+        """释放 RoBERTa 会话和 tokenizer。"""
+        with self.roberta_lock:
+            self.roberta_model = None
+            self.roberta_tokenizer = None
 
-    def load_cn_hubert(self, model_path: str = GSVModelFile.HUBERT_MODEL) -> bool:
-        if self.cn_hubert is not None:
-            return True
-        try:
-            # Hubert 也应用内存转换逻辑
-            if model_path == GSVModelFile.HUBERT_MODEL and os.path.exists(GSVModelFile.HUBERT_MODEL_WEIGHT_FP16):
-                self.cn_hubert = load_session_with_fp16_conversion(
-                    model_path,
-                    GSVModelFile.HUBERT_MODEL_WEIGHT_FP16,
-                    self.providers
-                )
-            else:
-                self.cn_hubert = onnxruntime.InferenceSession(
-                    model_path,
-                    providers=self.providers,
-                )
-            logger.info("Successfully loaded CN_HuBERT model.")
-            return True
-        except Exception as e:
-            logger.error(
-                f"Error: Failed to load ONNX model '{GSVModelFile.HUBERT_MODEL}'.\n"
-                f"Details: {e}"
-            )
-        return False
+    def load_sv_model(self) -> InferenceSession:
+        """打开一次性使用的说话人编码器会话。"""
+        path = get_config().sv_model
+        ensure_exists(path, "speaker encoder")
+        return self._open_session(path)
 
-    def get(self, character_name: str) -> Optional[GSVModel]:
-        character_name = character_name.lower()
-        language = self.character_to_language.get(character_name, 'Japanese')
-        if character_name in self.character_to_model:
-            model_map: dict = self.character_to_model[character_name]
-            # 简化获取逻辑
-            t2s_first_stage_decoder = model_map.get(GSVModelFile.T2S_FIRST_STAGE_DECODER_FP32) or \
-                                      model_map.get(GSVModelFile.T2S_FIRST_STAGE_DECODER_FP16)
-            t2s_stage_decoder = model_map.get(GSVModelFile.T2S_STAGE_DECODER_FP32) or \
-                                model_map.get(GSVModelFile.T2S_STAGE_DECODER_FP16)
-            prompt_encoder_path = os.path.join(self.character_model_paths[character_name], GSVModelFile.PROMPT_ENCODER)
+    def load_cn_hubert(self) -> InferenceSession:
+        """按配置打开一次性使用的中文 HuBERT 会话。"""
+        config = get_config()
+        directory = config.hubert_model_dir
+        int8_model = directory / "chinese-hubert-base_int8.onnx"
+        if config.use_int8_hubert and int8_model.is_file():
+            return self._open_session(int8_model)
+        path = directory / "chinese-hubert-base.onnx"
+        ensure_exists(path, "HuBERT")
+        return self._open_session(
+            path,
+            fp32_weights=directory / "chinese-hubert-base_weights.bin",
+            fp16_weights=directory / "chinese-hubert-base_weights_fp16.bin",
+        )
 
-            return GSVModel(
-                LANGUAGE=language,
-                T2S_ENCODER=model_map[GSVModelFile.T2S_ENCODER_FP32],
-                T2S_FIRST_STAGE_DECODER=t2s_first_stage_decoder,
-                T2S_STAGE_DECODER=t2s_stage_decoder,
-                VITS=model_map[GSVModelFile.VITS_FP32],
-                PROMPT_ENCODER=model_map[GSVModelFile.PROMPT_ENCODER],
-                PROMPT_ENCODER_PATH=prompt_encoder_path,
-            )
-        if character_name in self.character_model_paths:
-            model_dir = self.character_model_paths[character_name]
-            if self.load_character(character_name, model_dir, language=language):
-                return self.get(character_name)
-            else:
-                del self.character_model_paths[character_name]
+    @staticmethod
+    def _prompt_encoder_weights(model_path: str | Path) -> tuple[Path, Path]:
+        """返回参考编码图对应的 FP32 与 FP16 权重候选路径。"""
+        directory = Path(model_path).parent
+        return (
+            directory / GSVModelFile.PROMPT_ENCODER_WEIGHT_FP32,
+            directory / GSVModelFile.PROMPT_ENCODER_WEIGHT_FP16,
+        )
+
+    def prompt_encoder_key(self, model_path: str | Path) -> tuple:
+        """返回 prompt encoder 及说话人模型的文件指纹。"""
+        paths = (Path(model_path), *self._prompt_encoder_weights(model_path), get_config().sv_model)
+        fingerprints = []
+        for path in paths:
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
+            fingerprints.append((path, stat.st_mtime_ns, stat.st_size))
+        return tuple(fingerprints)
+
+    def load_prompt_encoder(self, model_path: str | Path) -> InferenceSession:
+        """打开角色的 prompt encoder，会话由调用方决定其生命周期。"""
+        fp32_path, fp16_path = self._prompt_encoder_weights(model_path)
+        return self._open_session(Path(model_path), fp32_weights=fp32_path, fp16_weights=fp16_path)
+
+    def get_character(self, name: str) -> Character | None:
+        """返回角色注册信息。"""
+        with self._character_lock:
+            return self._characters.get(name.lower())
+
+    def is_loaded(self, name: str) -> bool:
+        """判断角色模型会话是否已在缓存中。"""
+        with self._character_lock:
+            return self._models is not None and name.lower() in self._models
+
+    def get(self, name: str, *, expected: Character | None = None) -> GSVModel | None:
+        """获取角色会话，必要时按需加载。
+
+        未注册时返回 None。若传入 expected，角色在准备期间被更换时抛出 RuntimeError。
+        """
+        name = name.lower()
+        with self._character_lock:
+            character = self._characters.get(name)
+            if character is None:
                 return None
-        return None
+            if expected is not None and character != expected:
+                raise RuntimeError(f"Character {name!r} changed while its input was being prepared.")
+            return self._get_or_load(name, character)
 
-    def has_character(self, character_name: str) -> bool:
-        character_name = character_name.lower()
-        return character_name in self.character_model_paths
+    def load_character(self, character_name: str, model_dir: str, language: str) -> None:
+        """校验并注册角色，非低内存模式下立即加载会话。"""
+        name = character_name.lower()
+        character = Character.from_directory(model_dir, language)
+        with self._character_lock:
+            if get_config().low_memory_mode:
+                if self._characters.get(name) != character and self._models is not None:
+                    self._models.pop(name, None)
+                logger.info("Character %s registered for on-demand loading.", name)
+            else:
+                self._get_or_load(name, character)
+            self._characters[name] = character
 
-    def load_character(
-            self,
-            character_name: str,
-            model_dir: str,
-            language: str,
-    ) -> bool:
-        """
-        加载角色模型，如果需要，在内存中动态转换 FP16 权重。
-        """
-        character_name = character_name.lower()
-        if character_name in self.character_to_model:
-            _ = self.character_to_model[character_name]
-            return True
+    def _get_or_load(self, name: str, character: Character) -> GSVModel:
+        """在持有角色锁时获取会话，整组加载成功后才写入缓存。"""
+        if self._models is None:
+            self._models = LRUCacheDict(capacity=get_config().character_cache_size)
+        if self._characters.get(name) == character and name in self._models:
+            return self._models[name]
 
-        model_dict: Dict[str, Optional[InferenceSession]] = {}
+        model = self._load_voice(character)
+        self._models[name] = model
+        logger.info("Character %s loaded from %s.", name, character.directory)
+        return model
 
-        # 定义 ONNX 文件到 FP16 Bin 文件的映射关系
-        onnx_to_fp16_map = {
-            GSVModelFile.T2S_FIRST_STAGE_DECODER_FP32: GSVModelFile.T2S_DECODER_WEIGHT_FP16,
-            GSVModelFile.T2S_STAGE_DECODER_FP32: GSVModelFile.T2S_DECODER_WEIGHT_FP16,
-            GSVModelFile.VITS_FP32: GSVModelFile.VITS_WEIGHT_FP16,
-            GSVModelFile.PROMPT_ENCODER: GSVModelFile.PROMPT_ENCODER_WEIGHT_FP16
-        }
+    def _load_voice(self, character: Character) -> GSVModel:
+        """按照优化图优先级打开角色的全部推理会话。"""
+        files = GSVModelFile
+        directory = character.directory
+        config = get_config()
+        use_preoptimized = config.low_memory_mode and self.providers == ["CPUExecutionProvider"]
 
-        # 确定需要加载的模型列表
-        model_files_to_load = [
-            GSVModelFile.T2S_ENCODER_FP32,
-            GSVModelFile.VITS_FP32,
-            GSVModelFile.PROMPT_ENCODER,
-        ]
+        decoder_names = (files.T2S_FIRST_STAGE_DECODER_INT8, files.T2S_STAGE_DECODER_INT8)
+        optimized = self._optimized_decoders(directory, decoder_names) if use_preoptimized else {}
 
-        fp32_decoders = [GSVModelFile.T2S_FIRST_STAGE_DECODER_FP32, GSVModelFile.T2S_STAGE_DECODER_FP32]
-        model_files_to_load.extend(fp32_decoders)
+        def load_decoder(fp32_name: str, int8_name: str) -> InferenceSession:
+            """按 CPU 优化 INT8 图、普通 INT8 图、原始 FP32 图的顺序选择会话。"""
+            path = directory / int8_name
+            if int8_name in optimized:
+                return self._open_session(optimized[int8_name], optimized=True)
+            if path.is_file():
+                return self._open_session(path)
+            return self._open_session(
+                directory / fp32_name,
+                fp32_weights=directory / files.T2S_DECODER_WEIGHT_FP32,
+                fp16_weights=directory / files.T2S_DECODER_WEIGHT_FP16,
+            )
 
+        prompt_path = character.prompt_encoder_path
+        return GSVModel(
+            T2S_ENCODER=self._open_session(directory / files.T2S_ENCODER_FP32),
+            VITS=self._load_vits(directory, use_preoptimized),
+            T2S_FIRST_STAGE_DECODER=load_decoder(files.T2S_FIRST_STAGE_DECODER_FP32, decoder_names[0]),
+            T2S_STAGE_DECODER=load_decoder(files.T2S_STAGE_DECODER_FP32, decoder_names[1]),
+            PROMPT_ENCODER=self.load_prompt_encoder(prompt_path) if prompt_path and not config.low_memory_mode else None,
+            PROMPT_ENCODER_PATH=str(prompt_path) if prompt_path else None,
+        )
+
+    def _load_vits(self, directory: Path, use_preoptimized: bool) -> InferenceSession:
+        """加载声码器，优先使用当前运行时的预优化图。"""
+        files = GSVModelFile
+        source = directory / files.VITS_FP32
+        fp32_weights = directory / files.VITS_WEIGHT_FP32
+        fp16_weights = directory / files.VITS_WEIGHT_FP16
+        if use_preoptimized:
+            optimized = directory / files.preoptimized_vits_name()
+            sources = [path for path in (source, fp32_weights, fp16_weights) if path.is_file()]
+            if optimized.with_suffix(".bin").is_file() and self._is_current(optimized, sources):
+                return self._open_session(optimized, optimized=True)
+        return self._open_session(source, fp32_weights=fp32_weights, fp16_weights=fp16_weights)
+
+    def _optimized_decoders(self, directory: Path, decoder_names: tuple[str, str]) -> dict[str, Path]:
+        """查找时间戳有效的 INT8 解码图和原地 KV 图。"""
+        files = GSVModelFile
+        shared_weights = directory / files.preoptimized_decoder_weights()
+        graphs = {name: directory / files.preoptimized_decoder_name(name) for name in decoder_names}
+        if not shared_weights.is_file() or not all(
+            self._is_current(graph, [directory / name]) for name, graph in graphs.items()
+        ):
+            return {}
+
+        if get_config().gpt_append_kv:
+            append_graph = directory / files.append_kv_decoder_name()
+            if self._is_current(append_graph, [shared_weights, *graphs.values()]):
+                graphs[files.T2S_STAGE_DECODER_INT8] = append_graph
+            else:
+                logger.warning("Append-KV graph missing or stale. Run --append-kv-cache to regenerate it.")
+        return graphs
+
+    @staticmethod
+    def _is_current(graph: Path, sources: list[Path]) -> bool:
+        """判断优化图是否不早于所有源文件。"""
         try:
-            for model_file in model_files_to_load:
-                model_path = os.path.normpath(os.path.join(model_dir, model_file))
-
-                # 设置 Session Options
-                sess_options = onnxruntime.SessionOptions()
-                sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
-
-                if os.path.exists(model_path):
-                    fp16_bin_name = onnx_to_fp16_map.get(model_file)
-                    fp16_bin_path = os.path.join(model_dir, fp16_bin_name) if fp16_bin_name else None
-
-                    if fp16_bin_path and os.path.exists(fp16_bin_path):
-                        model_dict[model_file] = load_session_with_fp16_conversion(
-                            model_path, fp16_bin_path, self.providers, sess_options
-                        )
-                    else:
-                        model_dict[model_file] = onnxruntime.InferenceSession(
-                            model_path,
-                            providers=self.providers,
-                            sess_options=sess_options,
-                        )
-                elif model_file == GSVModelFile.PROMPT_ENCODER:
-                    model_dict[model_file] = None
-                else:
-                    raise FileNotFoundError(f'文件 {model_path} 不存在！')
-
-            # 日志信息
-            is_v2pp = model_dict[GSVModelFile.PROMPT_ENCODER] is not None
-            logger.info(
-                f"Character {character_name.capitalize()} loaded successfully.\n"
-                f"- Model Path: {model_dir}\n"
-                f"- Model Type: {'V2ProPlus' if is_v2pp else 'V2'}"
-            )
-
-            self.character_to_model[character_name] = model_dict
-            self.character_to_language[character_name] = language
-            self.character_model_paths[character_name] = model_dir
-            return True
-
-        except Exception as e:
-            logger.error(
-                f"Error: Failed to load ONNX model '{model_dir}'.\n"
-                f"Details: {e}"
-            )
+            timestamp = graph.stat().st_mtime_ns
+            return all(path.stat().st_mtime_ns <= timestamp for path in sources)
+        except FileNotFoundError:
             return False
 
-    def remove_all_character(self) -> None:
-        self.character_to_model.clear()
-        gc.collect()
+    def _open_session(
+        self,
+        path: Path,
+        *,
+        optimized: bool = False,
+        fp32_weights: Path | None = None,
+        fp16_weights: Path | None = None,
+    ) -> InferenceSession:
+        """按优化图或外置权重方式打开 ONNX Runtime 会话。"""
+        options = create_session_options()
+        if optimized:
+            options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        if fp16_weights and fp16_weights.is_file() and not (fp32_weights and fp32_weights.is_file()):
+            return load_session_with_fp16_conversion(str(path), str(fp16_weights), self.providers, options)
+        return InferenceSession(str(path), providers=self.providers, sess_options=options)
 
-    def remove_character(self, character_name: str) -> None:
-        character_name = character_name.lower()
-        if character_name in self.character_to_model:
-            del self.character_to_model[character_name]
-            gc.collect()
-            logger.info(f"Character {character_name.capitalize()} removed successfully.")
+    def remove_character(self, character_name: str, *, expected: Character | None = None) -> None:
+        """释放角色会话，同时保留注册信息以便下一次按需加载。"""
+        name = character_name.lower()
+        with self._character_lock:
+            if self._models is not None and (expected is None or self._characters.get(name) == expected):
+                self._models.pop(name, None)
 
 
 model_manager: ModelManager = ModelManager()

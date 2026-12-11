@@ -1,4 +1,3 @@
-import os
 import re
 from typing import List, Tuple, Dict
 import logging
@@ -8,7 +7,7 @@ import jieba_fast
 import jieba_fast.posseg as psg
 from g2pM import G2pM
 
-from ...Core.Resources import Chinese_G2P_DIR
+from ...Core.Config import get_config
 from ..SymbolsV2 import symbols_v2, symbol_to_id_v2
 from .ToneSandhi import ToneSandhi
 from .Normalization.text_normlization import TextNormalizer
@@ -57,7 +56,7 @@ class ChineseG2P:
 
     def load_opencpop_dict(self):
         # 加载 Opencpop 映射表
-        map_path = os.path.join(Chinese_G2P_DIR, "opencpop-strict.txt")
+        map_path = get_config().chinese_g2p_dir / "opencpop-strict.txt"
         with open(map_path, 'r', encoding='utf-8') as f:
             for line in f:
                 parts = line.strip().split("\t")

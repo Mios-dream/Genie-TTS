@@ -12,7 +12,9 @@ from .Normalization import normalize
 from .WordSegment import segment_text
 from ..SymbolsV2 import symbols_v2, symbol_to_id_v2
 from ..SymbolsV2 import PUNCTUATION
-from ...Core.Resources import English_G2P_DIR
+from ...Core.Config import get_config
+
+English_G2P_DIR = str(get_config().english_g2p_dir)
 
 # nltk 路径和分词器初始化
 nltk.data.path.append(English_G2P_DIR)

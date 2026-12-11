@@ -66,24 +66,16 @@ pip install genie-tts
 
 ## 📥 Pretrained Models
 
-When running GENIE for the first time, it requires downloading resource files (**~391MB**). You can follow the library's
-prompts to download them automatically.
-
-> Alternatively, you can manually download the files
-> from [HuggingFace](https://huggingface.co/High-Logic/Genie/tree/main/GenieData)
-> and place them in a local folder. Then set the `GENIE_DATA_DIR` environment variable **before** importing the library:
+GENIE requires resource files (**~391 MB**). Use the download function below or obtain the files from
+[HuggingFace](https://huggingface.co/High-Logic/Genie/tree/main/GenieData) and pass the local directory before loading a character.
 
 ```python
-import os
-
-# Set the path to your manually downloaded resource files
-# Note: Do this BEFORE importing genie_tts
-os.environ["GENIE_DATA_DIR"] = r"C:\path\to\your\GenieData"
-
 import genie_tts as genie
 
-# The library will now load resources from the specified directory
+genie.initialize(data_dir=r"C:\path\to\your\GenieData")
 ```
+
+Existing scripts can set `GENIE_DATA_DIR` before the first inference call. Restart the process or notebook kernel to change the configuration.
 
 If you want the optional Chinese RoBERTa text features used only for **Chinese inference**
 to improve Chinese prosody, you can also download them with:
@@ -122,7 +114,7 @@ Try it out with the example below:
 import genie_tts as genie
 import time
 
-# Automatically downloads required files on first run
+# Downloads the predefined voice on first use
 genie.load_predefined_character('mika')
 
 genie.tts(
